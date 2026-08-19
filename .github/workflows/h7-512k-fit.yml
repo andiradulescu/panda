@@ -1,0 +1,136 @@
+name: H7 512 KiB fit check
+
+on:
+  push:
+    branches:
+      - chatgpt/h7-512k-fit-20260819
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out current upstream panda
+        uses: actions/checkout@v4
+        with:
+          repository: commaai/panda
+          ref: dd8a5b3df77706337a11555377e7180c5adc8726
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: ./setup.sh
+
+      - name: Build and prove 512 KiB fit
+        shell: bash
+        run: |
+          set -euxo pipefail
+          source .venv/bin/activate
+
+          arm-none-eabi-gcc --version | head -n 1 | tee h7-fit-report.txt
+          git rev-parse HEAD | tee -a h7-fit-report.txt
+
+          cp board/stm32h7/stm32h7x5_flash.ld /tmp/stm32h7x5_flash.ld.orig
+          mkdir -p artifacts
+
+          build_one() {
+            local label="$1"
+            local release="$2"
+            local flash_kib="$3"
+
+            rm -rf board/obj
+            mkdir -p board/obj
+
+            if [[ "$release" == "release" ]]; then
+              CERT=board/certs/debug RELEASE=1 scons -Q \
+                board/obj/panda_h7.bin.signed \
+                board/obj/bootstub.panda_h7.bin
+            else
+              scons -Q \
+                board/obj/panda_h7.bin.signed \
+                board/obj/bootstub.panda_h7.bin
+            fi
+
+            local out="artifacts/${label}"
+            mkdir -p "$out"
+            cp board/obj/panda_h7/main.elf "$out/"
+            cp board/obj/panda_h7/main.bin "$out/"
+            cp board/obj/panda_h7.bin.signed "$out/"
+            cp board/obj/panda_h7/bootstub.elf "$out/"
+            cp board/obj/bootstub.panda_h7.bin "$out/"
+
+            {
+              echo
+              echo "=== ${label} (linker FLASH=${flash_kib} KiB) ==="
+              arm-none-eabi-size -B board/obj/panda_h7/main.elf
+              arm-none-eabi-size -B board/obj/panda_h7/bootstub.elf
+              stat --printf='%n %s bytes\n' \
+                board/obj/panda_h7/main.bin \
+                board/obj/panda_h7.bin.signed \
+                board/obj/bootstub.panda_h7.bin
+            } | tee -a h7-fit-report.txt
+
+            LABEL="$label" FLASH_KIB="$flash_kib" python3 - <<'PY' | tee -a h7-fit-report.txt
+          import os
+          from pathlib import Path
+
+          flash_bytes = int(os.environ["FLASH_KIB"]) * 1024
+          app_offset = 0x20000
+          boot_capacity = app_offset
+          app_capacity = flash_bytes - app_offset
+
+          main_size = Path("board/obj/panda_h7/main.bin").stat().st_size
+          signed_size = Path("board/obj/panda_h7.bin.signed").stat().st_size
+          boot_size = Path("board/obj/bootstub.panda_h7.bin").stat().st_size
+
+          app_headroom = app_capacity - signed_size
+          boot_headroom = boot_capacity - boot_size
+          highest_byte_exclusive = app_offset + signed_size
+
+          print(f"label={os.environ['LABEL']}")
+          print(f"boot_capacity={boot_capacity} bytes")
+          print(f"boot_size={boot_size} bytes")
+          print(f"boot_headroom={boot_headroom} bytes")
+          print(f"app_capacity={app_capacity} bytes")
+          print(f"main_bin_size={main_size} bytes")
+          print(f"signed_app_size={signed_size} bytes")
+          print(f"app_headroom={app_headroom} bytes")
+          print(f"highest_flash_offset_exclusive=0x{highest_byte_exclusive:X}")
+          print(f"fits_512k_layout={boot_size <= boot_capacity and signed_size <= app_capacity and highest_byte_exclusive <= flash_bytes}")
+
+          if int(os.environ["FLASH_KIB"]) == 512:
+            assert boot_size <= boot_capacity, "bootstub exceeds reserved 128 KiB"
+            assert signed_size <= app_capacity, "signed app exceeds 384 KiB app partition"
+            assert highest_byte_exclusive <= flash_bytes, "signed image crosses 512 KiB boundary"
+          PY
+          }
+
+          # Baseline: the repository's stock 1 MiB linker script.
+          cp /tmp/stm32h7x5_flash.ld.orig board/stm32h7/stm32h7x5_flash.ld
+          build_one stock-debug debug 1024
+          build_one stock-release release 1024
+
+          # Actual proof: constrain the linker to the 512 KiB physical flash range.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("board/stm32h7/stm32h7x5_flash.ld")
+          s = p.read_text()
+          old = "FLASH (rx)         : ORIGIN = 0x08000000, LENGTH = 1024K"
+          new = "FLASH (rx)         : ORIGIN = 0x08000000, LENGTH = 512K"
+          assert old in s
+          p.write_text(s.replace(old, new, 1))
+          PY
+
+          build_one 512k-debug debug 512
+          build_one 512k-release release 512
+
+      - name: Upload binaries and report
+        uses: actions/upload-artifact@v4
+        with:
+          name: h7-512k-fit-report
+          path: |
+            h7-fit-report.txt
+            artifacts/
+          if-no-files-found: error
