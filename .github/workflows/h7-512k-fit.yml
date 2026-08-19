@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - chatgpt/h7-512k-fit-20260819
+  pull_request:
 
 permissions:
   contents: read
